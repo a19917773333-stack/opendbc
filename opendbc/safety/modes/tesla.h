@@ -26,6 +26,8 @@
 static bool tesla_longitudinal = false;
 static bool tesla_fsd_14 = false;
 static bool tesla_stock_aeb = false;
+// 本地改动：全转发模式（车机 AP 独占，panda 只转发不拦截）
+static bool tesla_stock_ap = false;
 
 // Only rising edges while controls are not allowed are considered for these systems:
 
@@ -620,7 +622,7 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
 static bool tesla_fwd_hook(int bus_num, int addr) {
   bool block_msg = false;
 
-  if (bus_num == 2) {
+  if ((bus_num == 2) && !tesla_stock_ap) {  // 本地改动：全转发模式不拦截
     if (!tesla_summon) {
       // APS_eacMonitor
       if (addr == 0x27d) {
@@ -719,6 +721,7 @@ static safety_config tesla_init(uint16_t param) {
   const uint16_t TESLA_PARAM_SP_SPEED_BUTTON_VALIDATION = 512;
   const uint16_t TESLA_PARAM_SP_AUTO_SPEED_LIMIT = 1024;
   const uint16_t TESLA_PARAM_SP_ARS408_RADAR = 2048;
+  const uint16_t TESLA_PARAM_SP_STOCK_AP = 32;  // 本地改动
 
   tesla_has_vehicle_bus = GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_VEHICLE_BUS);
 
@@ -731,6 +734,7 @@ static safety_config tesla_init(uint16_t param) {
   }
 
   tesla_dynamic_auto_stock = GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_DYNAMIC_AUTO_STOCK);
+  tesla_stock_ap = GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_STOCK_AP);  // 本地改动
   tesla_ap_hybrid_handoff = GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_AP_HYBRID_HANDOFF);
   tesla_ap_hybrid_lateral_handoff = GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_AP_HYBRID_LATERAL_HANDOFF);
   tesla_turn_signal_validation = GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_TURN_SIGNAL_VALIDATION);

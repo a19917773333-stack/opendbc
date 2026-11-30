@@ -26,6 +26,7 @@ class TeslaFlagsSP(IntFlag):
   AUTO_SPEED_LIMIT = 131072  # Config: synchronize Tesla set speed to SP's resolved speed limit
   ARS408_RADAR = 262144  # Config: use isolated external Continental ARS408 backend
   RADAR_DISABLED = 524288  # Config: explicitly disable both Tesla radar backends
+  FSD_BRIDGE_LAT = 1048576  # Config: use the Tesla AP/FSD steering angle request as the lateral base command
 
 
 class MadsScreenButtonType:
@@ -45,3 +46,4 @@ class TeslaSafetyFlagsSP:
   SPEED_BUTTON_VALIDATION = 512
   AUTO_SPEED_LIMIT = 1024
   ARS408_RADAR = 2048
+  STOCK_AP = 32  # 本地改动：panda 全转发（车机 AP 独占）

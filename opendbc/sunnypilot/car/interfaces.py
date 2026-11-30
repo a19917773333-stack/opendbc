@@ -93,6 +93,7 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
   _initialize_tesla_speed_button_validation(CP, CP_SP, params_dict)
   _initialize_tesla_auto_speed_limit(CP, CP_SP, params_dict)
   _initialize_tesla_radar_backend(CP, CP_SP, params_dict)
+  _initialize_tesla_stock_ap(CP, CP_SP, params_dict)
   _initialize_radar_tracks(CP, CP_SP, can_recv, can_send)
   _initialize_stop_and_go(CP, CP_SP, params_dict)
   _initialize_toyota(CP, CP_SP, params_dict)
@@ -118,6 +119,8 @@ def _initialize_coop_steering(CP: structs.CarParams, CP_SP: structs.CarParamsSP,
     coop_steering = int(params_dict.get("TeslaCoopSteering", 0)) == 1
     if coop_steering:
       CP_SP.flags |= TeslaFlagsSP.COOP_STEERING.value
+    if int(params_dict.get("TeslaFsdBridgeLat", 0)) == 1:
+      CP_SP.flags |= TeslaFlagsSP.FSD_BRIDGE_LAT.value
 
 
 def _initialize_tesla_mads_screen_button(CP: structs.CarParams, CP_SP: structs.CarParamsSP,
@@ -150,6 +153,15 @@ def _initialize_tesla_ap_hybrid(CP: structs.CarParams, CP_SP: structs.CarParamsS
     if int(params_dict.get("TeslaDynamicApLongitudinal", 0)) == 1:
       CP_SP.flags |= TeslaFlagsSP.DYNAMIC_AP_LONGITUDINAL.value
     CP_SP.safetyParam |= TeslaSafetyFlagsSP.AP_HYBRID_HANDOFF | TeslaSafetyFlagsSP.AP_HYBRID_LATERAL_HANDOFF
+
+
+def _initialize_tesla_stock_ap(CP: structs.CarParams, CP_SP: structs.CarParamsSP,
+                               params_dict: dict[str, str]) -> None:
+  """本地改动：存在 /data/stock_ap_enabled 时，panda 全转发车机 AP 报文（FSD 独占模式）。"""
+  import os
+  if CP.brand == 'tesla' and os.path.exists('/data/stock_ap_enabled'):
+    from opendbc.sunnypilot.car.tesla.values import TeslaSafetyFlagsSP
+    CP_SP.safetyParam |= TeslaSafetyFlagsSP.STOCK_AP
 
 
 def _initialize_tesla_turn_signal_validation(CP: structs.CarParams, CP_SP: structs.CarParamsSP,

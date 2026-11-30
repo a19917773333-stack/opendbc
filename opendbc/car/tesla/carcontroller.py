@@ -7,9 +7,15 @@ from opendbc.car.tesla.teslacan import TeslaCAN
 from opendbc.car.tesla.values import CarControllerParams
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.sunnypilot.car.tesla.coop_steering import CoopSteeringCarController
+from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from opendbc.sunnypilot.car.tesla.dynamic_acc_debug import log_dynamic_acc
 from opendbc.sunnypilot.car.tesla.ars408.transmitter import ARS408Transmitter
 from opendbc.sunnypilot.car.tesla.speed_limit_controller import TeslaSpeedLimitController
+
+try:
+  from openpilot.common.params import Params
+except ImportError:
+  Params = None
 
 SP_TAKEOVER_RAMP_FRAMES = 100
 SP_TAKEOVER_ACCEL_RATE_UP = 0.6
@@ -24,11 +30,20 @@ def get_safety_CP():
 
 
 class CarController(CarControllerBase):
+  STEERING_OUTPUT_MAX_DEG = 359.0
+
   def __init__(self, dbc_names, CP, CP_SP):
     CarControllerBase.__init__(self, dbc_names, CP, CP_SP)
     self.coop_steer = CoopSteeringCarController()
     self.speed_limit_controller = TeslaSpeedLimitController(CP_SP)
+    self.fsd_bridge_enabled = bool(CP_SP.flags & TeslaFlagsSP.FSD_BRIDGE_LAT.value)
+    if Params is not None:
+      try:
+        self.fsd_bridge_enabled = Params().get_bool("TeslaFsdBridgeLat")
+      except Exception:
+        pass
     self.apply_angle_last = 0
+    self.apply_angle_mixed = 0
     self.packer = CANPacker(dbc_names[Bus.party])
     self.tesla_can = TeslaCAN(CP, self.packer)
     self.ars408_transmitter = ARS408Transmitter(CP_SP)
@@ -79,11 +94,35 @@ class CarController(CarControllerBase):
       self._log_lateral_transition("leaving_stock_lateral", CC, CS)
 
     if self.frame % 2 == 0 and not stock_lateral:
-      # Angular rate limit based on speed
-      self.apply_angle_last = apply_steer_angle_limits_vm(actuators.steeringAngleDeg, self.apply_angle_last, CS.out.vEgoRaw, CS.out.steeringAngleDeg,
-                                                          lat_active, CarControllerParams, self.VM)
+      stock_steering = getattr(CS, "das_steering_control", None)
+      fsd_bridge_active = self.fsd_bridge_enabled and stock_steering is not None
+      if fsd_bridge_active:
+        # Tesla CAN steering angles use the opposite sign from openpilot's convention.
+        apply_angle = -float(stock_steering["DAS_steeringAngleRequest"])
+        stock_control_type = int(stock_steering["DAS_steeringControlType"])
+      else:
+        # Angular rate limit based on speed
+        self.apply_angle_last = apply_steer_angle_limits_vm(actuators.steeringAngleDeg, self.apply_angle_last, CS.out.vEgoRaw,
+                                                            CS.out.steeringAngleDeg, lat_active, CarControllerParams, self.VM)
+        apply_angle = self.apply_angle_last
+        stock_control_type = None
 
-      can_sends.append(self.tesla_can.create_steering_control(*self.coop_steer.update(self.apply_angle_last, lat_active, self.CP_SP, CS, self.VM)))
+      coop_steering = self.coop_steer.update(
+        apply_angle, lat_active, self.CP_SP, CS, self.VM,
+        apply_limits=not fsd_bridge_active, control_type=stock_control_type,
+      )
+      apply_angle = float(np.clip(coop_steering.steeringAngleDeg, -self.STEERING_OUTPUT_MAX_DEG, self.STEERING_OUTPUT_MAX_DEG))
+      self.apply_angle_mixed = apply_angle
+
+      if fsd_bridge_active:
+        can_sends.append(self.tesla_can.create_steering_control(
+          apply_angle, True, control_type=coop_steering.control_type,
+          haptic_request=stock_steering.get("DAS_steeringHapticRequest", 0), raw_control_type=True,
+        ))
+      else:
+        can_sends.append(self.tesla_can.create_steering_control(
+          apply_angle, coop_steering.lat_active, coop_steering.control_type,
+        ))
 
     if self.frame % 10 == 0:
       can_sends.append(self.tesla_can.create_steering_allowed())
@@ -135,7 +174,7 @@ class CarController(CarControllerBase):
 
     # TODO: HUD control
     new_actuators = actuators.as_builder()
-    new_actuators.steeringAngleDeg = self.apply_angle_last
+    new_actuators.steeringAngleDeg = self.apply_angle_mixed
     new_actuators.accel = self.coop_steer.coop_apply_angle_sat_last # debug
     new_actuators.curvature = float(self.coop_steer.debug_angle_desired_limited) # debug
     new_actuators.torque = float(self.coop_steer.angle_override) # debug
