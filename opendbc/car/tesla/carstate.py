@@ -37,6 +37,10 @@ class CarState(CarStateBase, CarStateExt):
     self.prev_acc_state = 0
     self.prev_speed_control_state = 0
     self.das_control = None
+    self.das_long_control = None
+    self.das_status2_raw = None
+    self.das_status2_updated = False
+    self.custom_acc_scroll_frames = []
     self.das_steering_control = None
 
   def update_summon_state(self, summon_state: str, cruise_enabled: bool):
@@ -82,7 +86,7 @@ class CarState(CarStateBase, CarStateExt):
     ret.steeringTorqueEps = -epas_status["EPAS3S_steeringRackForce"] * STEERING_KNUCKLE_ARM_LENGTH_M / self.CP.steerRatio
 
     # stock handsOnLevel uses >0.5 for 0.25s, but is too slow
-    ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > STEER_THRESHOLD, 5)
+    ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > STEER_THRESHOLD, 8)
 
     eac_status = self.can_define.dv["EPAS3S_sysStatus"]["EPAS3S_eacStatus"].get(int(epas_status["EPAS3S_eacStatus"]), None)
     ret.steerFaultPermanent = eac_status == "EAC_FAULT"
@@ -193,6 +197,9 @@ class CarState(CarStateBase, CarStateExt):
 
     # Messages needed by carcontroller
     self.das_control = copy.copy(cp_ap_party.vl["DAS_control"])
+    das_long_control = cp_ap_party.vl["DAS_longControl"]
+    self.das_long_control = (copy.copy(das_long_control)
+                           if int(das_long_control["DAS_longControlStack"]) == 3 else None)
     self.das_steering_control = copy.copy(cp_ap_party.vl["DAS_steeringControl"])
 
     CarStateExt.update(self, ret, ret_sp, can_parsers)

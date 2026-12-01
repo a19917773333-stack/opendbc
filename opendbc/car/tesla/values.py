@@ -131,6 +131,10 @@ class CarControllerParams:
 class TeslaSafetyFlags(IntFlag):
   LONG_CONTROL = 1
   FSD_14 = 2
+  FSD_LONG_CHILL = 4
+
+  # deprecated aliases
+  DAS_STEERING_3_BIT_DEPRECATED = 2
 
 
 class TeslaFlags(IntFlag):
@@ -142,4 +146,5 @@ class TeslaFlags(IntFlag):
 DBC = CAR.create_dbc_map()
 
 STEER_THRESHOLD = 1
+STEER_THRESHOLD = 2.0  # Nm - ignore normal hand rest torque; EPS raises handsOnLevel=3 near 2.5 Nm
 STEER_DISENGAGE_THRESHOLD = 5.0

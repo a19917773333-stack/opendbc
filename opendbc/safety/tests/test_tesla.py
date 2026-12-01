@@ -112,6 +112,25 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
     self.__class__.cnt_epas += 1
     return self.packer.make_can_msg_safety("EPAS3S_sysStatus", 0, values)
 
+  def test_fsd_bridge_lat_skips_steering_vm_check(self):
+    self.assertTrue(self._rx(self._pcm_status_msg(True)))
+    for _ in range(8):
+      self.assertTrue(self._rx(self._speed_msg(30)))
+      self.assertTrue(self._rx(self._speed_msg_2(30)))
+    self.safety.set_controls_allowed(True)
+    self.assertFalse(self._tx(self._angle_cmd_msg(100.0, True)))
+
+    self.addCleanup(self.safety.set_current_safety_param_sp, 0)
+    self.safety.set_current_safety_param_sp(TeslaSafetyFlagsSP.FSD_BRIDGE_LAT)
+    self.safety.set_safety_hooks(CarParams.SafetyModel.tesla, self.SAFETY_PARAM)
+    self.safety.init_tests()
+    self.assertTrue(self._rx(self._pcm_status_msg(True)))
+    for _ in range(8):
+      self.assertTrue(self._rx(self._speed_msg(30)))
+      self.assertTrue(self._rx(self._speed_msg_2(30)))
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._angle_cmd_msg(100.0, True)))
+
   def _user_brake_msg(self, brake, quality_flag: bool = True):
     values = {"ESP_driverBrakeApply": 2 if brake else 1}
     if not quality_flag:

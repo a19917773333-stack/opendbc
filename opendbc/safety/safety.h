@@ -256,6 +256,14 @@ bool safety_tx_hook(CANPacket_t *msg) {
   return !relay_malfunction && whitelisted && safety_allowed;
 }
 
+bool safety_inject_hook(const CANPacket_t *rx, CANPacket_t *tx, uint8_t *tx_bus) {
+  return (current_hooks->inject != NULL) && current_hooks->inject(rx, tx, tx_bus);
+}
+
+bool safety_rx_preprocess_hook(CANPacket_t *rx) {
+  return (current_hooks->rx_preprocess != NULL) && current_hooks->rx_preprocess(rx);
+}
+
 static int get_fwd_bus(int bus_num) {
   int destination_bus;
   if (bus_num == 0) {

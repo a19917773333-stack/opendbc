@@ -66,6 +66,13 @@ class CarStateExt:
     self.CP_SP = CP_SP
 
     self.active_touch_points = 0
+    self.comma2B9Accel = 0.0
+    self.comma2B9Speed = 0.0
+    self.kickAssActive = False
+    self.catchUpActive = False
+    self.keepCloseActive = False
+    self.keepCloseStopActive = False
+    self.earlyBrakeActive = False
     self.tesla_stock_longitudinal_active = False
     self.tesla_ap_hybrid_active = False
     self.tesla_autopilot_active = False
@@ -729,6 +736,8 @@ class CarStateExt:
       finger_count = None
       if self.CP_SP.flags & TeslaFlagsSP.MADS_SCREEN_BUTTON_3_FINGER:
         finger_count = 3
+      elif self.CP_SP.flags & TeslaFlagsSP.MADS_SCREEN_BUTTON_4_FINGER:
+        finger_count = 4
       elif self.CP_SP.flags & TeslaFlagsSP.MADS_SCREEN_BUTTON_5_FINGER:
         finger_count = 5
 
@@ -784,6 +793,18 @@ class CarStateExt:
         self._log_dynamic_state("followup", ret, speed_kph, remaining_frames=self._dyn_debug_followup_frames)
       self._dyn_debug_followup_frames -= 1
     ret_sp.flags |= self._longitudinal_source_flags().value
+
+    das_long = getattr(self, "das_long_control", None)
+    if das_long is not None:
+      ret_sp.tesla209Accel = float(das_long["DAS_velocityProfile_accelFwd_t0"])
+      ret_sp.tesla209Speed = float(das_long["DAS_velocityProfile_futureTargetSpeedFwd"])
+    ret_sp.comma2B9Accel = float(self.comma2B9Accel)
+    ret_sp.comma2B9Speed = float(self.comma2B9Speed)
+    ret_sp.kickAssActive = bool(self.kickAssActive)
+    ret_sp.catchUpActive = bool(self.catchUpActive)
+    ret_sp.keepCloseActive = bool(self.keepCloseActive)
+    ret_sp.keepCloseStopActive = bool(self.keepCloseStopActive)
+    ret_sp.earlyBrakeActive = bool(self.earlyBrakeActive)
 
     speed_units = self.can_define.dv["DI_state"]["DI_speedUnits"].get(int(cp_party.vl["DI_state"]["DI_speedUnits"]), None)
     speed_limit = cp_ap_party.vl["DAS_status"]["DAS_fusedSpeedLimit"]

@@ -144,6 +144,8 @@ class CarControlSP:
   leadOne: 'LeadData' = field(default_factory=lambda: LeadData())
   leadTwo: 'LeadData' = field(default_factory=lambda: LeadData())
   intelligentCruiseButtonManagement: 'IntelligentCruiseButtonManagement' = field(default_factory=lambda: IntelligentCruiseButtonManagement())
+  cancelFsdAutoTurnSignal: bool = auto_field()
+  kickAssNavigationBlocked: bool = auto_field()
 
   @auto_dataclass
   class Param:
@@ -175,3 +177,12 @@ class CarStateSP:
   speedLimit: float = auto_field()
   flags: int = auto_field()
   teslaRoadContext: TeslaRoadContext = field(default_factory=TeslaRoadContext)
+  tesla209Accel: float = auto_field()
+  tesla209Speed: float = auto_field()
+  comma2B9Accel: float = auto_field()
+  comma2B9Speed: float = auto_field()
+  kickAssActive: bool = auto_field()
+  catchUpActive: bool = auto_field()
+  keepCloseActive: bool = auto_field()
+  keepCloseStopActive: bool = auto_field()
+  earlyBrakeActive: bool = auto_field()

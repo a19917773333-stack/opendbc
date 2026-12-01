@@ -87,10 +87,13 @@ class RadarInterfaceBase(ABC):
     self.rcp = None
     self.pts: dict[int, structs.RadarData.RadarPoint] = {}
     self.track_id: int = 0
+    self.disable_radar = False
     self.frame = 0
 
   def update(self, can_packets: list[tuple[int, list[CanData]]]) -> structs.RadarDataT | None:
     self.frame += 1
+    if self.disable_radar:
+      return structs.RadarData() if (self.frame % 5) == 0 else None
     if (self.frame % 5) == 0:  # 20 Hz is very standard
       return structs.RadarData()
     return None
@@ -401,6 +404,10 @@ class CarControllerBase(ABC):
     self.CP_SP = CP_SP
     self.frame = 0
     self.secoc_key: bytes = b"00" * 16
+
+  def update_params(self, params) -> None:
+    """Optional low-rate parameter refresh hook for car controllers."""
+    pass
 
   @abstractmethod
   def update(self, CC: structs.CarControl, CC_SP: structs.CarControlSP, CS: CarStateBase, now_nanos: int) -> tuple[structs.CarControl.Actuators, list[CanData]]:

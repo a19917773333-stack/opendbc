@@ -13,6 +13,21 @@ class CarInterface(CarInterfaceBase):
   CarController = CarController
   RadarInterface = RadarInterface
 
+  def update(self, can_packets):
+    self.CS.das_status2_updated = False
+    self.CS.custom_acc_scroll_frames = []
+    settings = getattr(getattr(self, "CC", None), "settings", None)
+    custom_acc_speed_active = bool(settings is not None and settings.custom_acc_speed_enabled and
+                                  not settings.bus1_radar)
+    for _, packets in can_packets:
+      for address, dat, src in packets:
+        if address == 0x389 and src == CANBUS.autopilot_party:
+          self.CS.das_status2_raw = bytes(dat)
+          self.CS.das_status2_updated = True
+        elif address == 0x3C2 and src == CANBUS.vehicle and custom_acc_speed_active:
+          self.CS.custom_acc_scroll_frames.append(bytes(dat))
+    return super().update(can_packets)
+
   @staticmethod
   def _get_params(ret: structs.CarParams, candidate, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
     ret.brand = "tesla"

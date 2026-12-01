@@ -28,6 +28,9 @@ class ARS408RadarInterface(RadarInterfaceBase):
     self.radar_off_can = bool(CP.radarUnavailable)
 
   def update(self, can_packets: list[tuple[int, list[CanData]]]) -> structs.RadarDataT | None:
+    if self.disable_radar:
+      return super().update(can_packets)
+
     if self.radar_off_can:
       return super().update(None)
     self.frame += 1

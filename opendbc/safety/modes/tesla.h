@@ -3,6 +3,7 @@
 #include "opendbc/safety/declarations.h"
 
 #define TESLA_COMMON_RX_CHECKS \
+  {.msg = {{0x209, 2, 8, 25U, .max_counter = 7U, .ignore_quality_flag = true}, { 0 }, { 0 }}},    /* DAS_longControl */                              \
   {.msg = {{0x2b9, 2, 8, 25U, .max_counter = 7U, .ignore_quality_flag = true}, { 0 }, { 0 }}},    /* DAS_control */                                  \
   {.msg = {{0x488, 2, 4, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},   /* DAS_steeringControl */                          \
   {.msg = {{0x257, 0, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},   /* DI_speed (speed in kph, gas pressed) */         \
@@ -24,10 +25,24 @@
 #define TESLA_TURN_SIGNAL_SESSION_MAX_FRAMES 1200U
 
 static bool tesla_longitudinal = false;
+static bool tesla_fsd_long_chill = false;
+static bool tesla_custom_acc_speed = false;
+static uint8_t tesla_long_control_stack = 0U;
 static bool tesla_fsd_14 = false;
 static bool tesla_stock_aeb = false;
 // 本地改动：全转发模式（车机 AP 独占，panda 只转发不拦截）
 static bool tesla_stock_ap = false;
+// FSD lateral bridge: use the stock AP/FSD steering angle as the base command.
+// Skip the software VM angle check so the passthrough angle is not blocked.
+static bool tesla_fsd_bridge_lat = false;
+
+static bool tesla_nag_killer_enabled = false;
+static uint8_t tesla_nag_ap_state = 0xFFU;
+static uint8_t tesla_nag_hands_on_require = 0xFFU;
+
+void tesla_set_nag_killer_enabled(bool enabled) {
+  tesla_nag_killer_enabled = enabled;
+}
 
 // Only rising edges while controls are not allowed are considered for these systems:
 
@@ -90,7 +105,9 @@ static uint8_t tesla_ambient_session_count = 0U;
 static uint8_t tesla_get_counter(const CANPacket_t *msg) {
 
   uint8_t cnt = 0;
-  if (msg->addr == 0x2b9U) {
+  if (msg->addr == 0x209U) {
+    cnt = msg->data[1] & 0x07U;
+  } else if (msg->addr == 0x2b9U) {
     // Signal: DAS_controlCounter
     cnt = msg->data[6] >> 5;
   } else if (msg->addr == 0x488U) {
@@ -115,7 +132,13 @@ static uint8_t tesla_get_counter(const CANPacket_t *msg) {
 
 static int _tesla_get_checksum_byte(const int addr) {
   int checksum_byte = -1;
-  if ((addr == 0x370) || (addr == 0x2b9) || (addr == 0x155)) {
+  if (addr == 0x209) {
+    // Signal: DAS_longControlChecksum
+    checksum_byte = 0;
+  } else if (addr == 0x389) {
+    // Signal: DAS_status2Checksum
+    checksum_byte = 7;
+  } else if ((addr == 0x370) || (addr == 0x2b9) || (addr == 0x155)) {
     // Signal: EPAS3S_sysStatusChecksum, DAS_controlChecksum, ESP_wheelRotationChecksum
     checksum_byte = 7;
   } else if (addr == 0x488) {
@@ -155,6 +178,69 @@ static uint32_t tesla_compute_checksum(const CANPacket_t *msg) {
     }
   }
   return chksum;
+}
+
+static bool tesla_nag_inject_hook(const CANPacket_t *msg, CANPacket_t *echo, uint8_t *tx_bus) {
+  const int len = GET_LEN(msg);
+
+  // Model 3/Y broadcast DAS_status on bus 2. Track the active AP state and
+  // the hands-on requirement before forwarding the next EPAS status frame.
+  if ((msg->bus == 2U) && ((msg->addr == 0x399U) || (msg->addr == 0x39BU)) && (len == 8)) {
+    tesla_nag_ap_state = msg->data[0] & 0x0FU;
+    tesla_nag_hands_on_require = (msg->data[5] >> 2) & 0x0FU;
+    return false;
+  }
+
+  if (!tesla_nag_killer_enabled || (msg->bus != 0U) || (msg->addr != 0x370U) || (len != 8)) {
+    return false;
+  }
+
+  const uint8_t hands_on_level = (msg->data[4] >> 6) & 0x03U;
+  const bool ap_active = (tesla_nag_ap_state >= 3U) && (tesla_nag_ap_state <= 6U);
+  if (!ap_active || (hands_on_level != 0U) || (tesla_nag_hands_on_require == 1U)) {
+    return false;
+  }
+
+  uint16_t torque_raw;
+  if (tesla_nag_hands_on_require == 2U) {
+    torque_raw = 2170U;  // 1.20 Nm: (1.20 + 20.5) / 0.01
+  } else if ((tesla_nag_hands_on_require == 3U) || (tesla_nag_hands_on_require == 4U)) {
+    torque_raw = 2280U;  // 2.30 Nm: (2.30 + 20.5) / 0.01
+  } else {
+    return false;
+  }
+
+  *echo = *msg;
+  echo->bus = 2U;
+  echo->returned = 0U;
+  echo->rejected = 0U;
+  echo->data[2] = (msg->data[2] & 0xF0U) | ((torque_raw >> 8) & 0x0FU);
+  echo->data[3] = torque_raw & 0xFFU;
+  echo->data[4] = (msg->data[4] & 0x3FU) | 0x40U;
+  echo->data[6] = (msg->data[6] & 0xF0U) | ((msg->data[6] + 1U) & 0x0FU);
+  echo->data[7] = (uint8_t)tesla_compute_checksum(echo);
+  *tx_bus = 2U;
+  return true;
+}
+
+// Suppress light steering-torque hands-on overrides before the frame reaches
+// safety, openpilot, and the forwarded autopilot bus. Strong yanks above 5 Nm
+// still pass through unchanged so the driver can always force a disengage.
+static bool tesla_nag_mask_hook(CANPacket_t *msg) {
+  const int len = GET_LEN(msg);
+  if (!tesla_nag_killer_enabled || (msg->bus != 0U) || (msg->addr != 0x370U) || (len != 8)) {
+    return false;
+  }
+
+  const uint8_t hands_on_level = (msg->data[4] >> 6) & 0x03U;
+  const int torsion_bar_torque = (((msg->data[2] & 0x0FU) << 8) | msg->data[3]) - 2050;
+  if ((hands_on_level < 3U) || (SAFETY_ABS(torsion_bar_torque) > TESLA_STEERING_DISENGAGE_TORQUE)) {
+    return false;
+  }
+
+  msg->data[4] = (msg->data[4] & 0x3FU) | 0x40U;
+  msg->data[7] = (uint8_t)tesla_compute_checksum(msg);
+  return true;
 }
 
 static bool tesla_get_quality_flag_valid(const CANPacket_t *msg) {
@@ -317,6 +403,11 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
       tesla_stock_aeb = (msg->data[2] & 0x03U) == 1U;
     }
 
+    // DAS_longControl stack 3 carries the stock longitudinal profile.
+    if (msg->addr == 0x209U) {
+      tesla_long_control_stack = msg->data[7] >> 5;
+    }
+
     // DAS_steeringControl
     if (msg->addr == 0x488U) {
       int steering_control_type = msg->data[2] >> 6;
@@ -347,6 +438,12 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
     .slip_factor = -0.000580374383851451,  // calc_slip_factor(VM)
     .steer_ratio = 12.,
     .wheelbase = 2.89,
+  };
+
+  const LongitudinalLimits TESLA_LONG_BRIDGE_LIMITS = {
+    .max_accel = 450,       // 3 m/s^2
+    .min_accel = 250,       // -5.0 m/s^2
+    .inactive_accel = 375,  // 0. m/s^2
   };
 
   const LongitudinalLimits TESLA_LONG_LIMITS = {
@@ -384,7 +481,8 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
     }
     lateral_takeover = tesla_ap_stock_lateral_active;
 
-    if (steer_angle_cmd_checks_vm(desired_angle, steer_control_enabled, TESLA_STEERING_LIMITS, TESLA_STEERING_PARAMS)) {
+    if (!tesla_fsd_bridge_lat &&
+        steer_angle_cmd_checks_vm(desired_angle, steer_control_enabled, TESLA_STEERING_LIMITS, TESLA_STEERING_PARAMS)) {
       violation = true;
     }
 
@@ -428,6 +526,8 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
     int raw_accel_min = ((msg->data[5] & 0x0FU) << 5) | (msg->data[4] >> 3);
     int acc_state = msg->data[1] >> 4;
 
+    const bool bridge_long = tesla_fsd_long_chill && !tesla_longitudinal && !tesla_stock_ap &&
+                             !tesla_stock_longitudinal_active;
     if (tesla_longitudinal) {
       // Stock mode echoes Tesla's own DAS_control values via TX channel.
       // These are inherently safe — skip accel checks so hard braking etc. passes.
@@ -439,6 +539,12 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
         violation |= longitudinal_accel_checks(raw_accel_max, TESLA_LONG_LIMITS);
         violation |= longitudinal_accel_checks(raw_accel_min, TESLA_LONG_LIMITS);
       }
+    } else if (bridge_long) {
+      if (!controls_allowed) {
+        violation = true;
+      }
+      violation |= longitudinal_accel_checks(raw_accel_max, TESLA_LONG_BRIDGE_LIMITS);
+      violation |= longitudinal_accel_checks(raw_accel_min, TESLA_LONG_BRIDGE_LIMITS);
     } else {
       // Can only send cancel longitudinal messages when not controlling longitudinal
       if (acc_state != 13) {  // ACC_CANCEL_GENERIC_SILENT
@@ -447,6 +553,35 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
 
       // No actuation is allowed when not controlling longitudinal
       if ((raw_accel_max != TESLA_LONG_LIMITS.inactive_accel) || (raw_accel_min != TESLA_LONG_LIMITS.inactive_accel)) {
+        violation = true;
+      }
+    }
+  }
+
+  // DAS_longControl stack 3 bridge. Only forward a checksum-valid profile while
+  // openpilot longitudinal is not active and the bridge setting is enabled.
+  if (msg->addr == 0x209U) {
+    const bool bridge_long = tesla_fsd_long_chill && !tesla_longitudinal && !tesla_stock_ap &&
+                             !tesla_stock_longitudinal_active;
+    const uint8_t long_control_stack = msg->data[7] >> 5;
+    if (!(bridge_long && controls_allowed) || tesla_stock_aeb || (long_control_stack != 3U) ||
+        (tesla_compute_checksum(msg) != tesla_get_checksum(msg))) {
+      violation = true;
+    }
+  }
+
+  // Custom ACC set-speed replacement for DAS_status2.
+  if (msg->addr == 0x389U) {
+    if (!tesla_custom_acc_speed || tesla_summon || (tesla_compute_checksum(msg) != tesla_get_checksum(msg))) {
+      violation = true;
+    }
+  }
+
+  // Service-mode diagnostic request: fixed four-frame sequence.
+  if (msg->addr == 0x339U) {
+    const uint8_t service_payload[8] = {0U, 0U, 0U, 0U, 0U, 0x80U, 0U, 0U};
+    for (uint8_t i = 0U; i < 8U; i++) {
+      if (msg->data[i] != service_payload[i]) {
         violation = true;
       }
     }
@@ -622,8 +757,22 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
 static bool tesla_fwd_hook(int bus_num, int addr) {
   bool block_msg = false;
 
-  if ((bus_num == 2) && !tesla_stock_ap) {  // 本地改动：全转发模式不拦截
+  const bool bridge_owns_lateral = tesla_fsd_bridge_lat && !tesla_ap_stock_lateral_active && !tesla_stock_steering_control;
+  if ((bus_num == 2) && (!tesla_stock_ap || bridge_owns_lateral)) {  // 本地改动：全转发模式不拦截
     if (!tesla_summon) {
+      // Custom ACC speed replaces the AP-computed DAS_status2 object.
+      if (tesla_custom_acc_speed && (addr == 0x389)) {
+        block_msg = true;
+      }
+
+      const bool bridge_long = tesla_fsd_long_chill && !tesla_longitudinal && !tesla_stock_ap &&
+                               !tesla_stock_longitudinal_active;
+      if (bridge_long && (addr == 0x2b9) && !tesla_stock_aeb && controls_allowed) {
+        block_msg = true;
+      }
+      if (bridge_long && (addr == 0x209) && (tesla_long_control_stack == 3U) && !tesla_stock_aeb && controls_allowed) {
+        block_msg = true;
+      }
       // APS_eacMonitor
       if (addr == 0x27d) {
         block_msg = true;
@@ -648,12 +797,15 @@ static bool tesla_fwd_hook(int bus_num, int addr) {
 static safety_config tesla_init(uint16_t param) {
 
   static const CanMsg TESLA_M3_Y_TX_MSGS[] = {
+    {0x209, 0, 8, .check_relay = true, .disable_static_blocking = true},  // DAS_longControl bridge
+    {0x389, 0, 8, .check_relay = true, .disable_static_blocking = true},  // DAS_status2 custom ACC
+    {0x339, 1, 8, .check_relay = false, .disable_static_blocking = true}, // Service mode
     {0x488, 0, 4, .check_relay = true, .disable_static_blocking = true},   // DAS_steeringControl
     {0x2b9, 0, 8, .check_relay = false},                                   // DAS_control (for cancel)
     {0x27D, 0, 3, .check_relay = true, .disable_static_blocking = true},   // APS_eacMonitor
     {0x082, 0, 8, .check_relay = false, .disable_static_blocking = true},  // UI_tripPlanning (precondition)
     {0x3FD, 0, 8, .check_relay = false, .disable_static_blocking = true},  // UI_autopilotControl (FSD unlock)
-    {0x370, 0, 8, .check_relay = false, .disable_static_blocking = true},  // EPAS3S_sysStatus (nag killer)
+    {0x370, 2, 8, .check_relay = false, .disable_static_blocking = true},  // EPAS3S_sysStatus counter+1 echo
     {0x399, 0, 8, .check_relay = false, .disable_static_blocking = true},  // ISA speed chime suppress
     {0x3E9, 1, 8, .check_relay = false, .disable_static_blocking = true},  // DAS_bodyControls (validation only)
     {0x3C2, 1, 8, .check_relay = false, .disable_static_blocking = true},  // VCLEFT_switchStatus (validation only)
@@ -661,12 +813,15 @@ static safety_config tesla_init(uint16_t param) {
   };
 
   static const CanMsg TESLA_M3_Y_LONG_TX_MSGS[] = {
+    {0x209, 0, 8, .check_relay = true, .disable_static_blocking = true},  // DAS_longControl bridge
+    {0x389, 0, 8, .check_relay = true, .disable_static_blocking = true},  // DAS_status2 custom ACC
+    {0x339, 1, 8, .check_relay = false, .disable_static_blocking = true}, // Service mode
     {0x488, 0, 4, .check_relay = true, .disable_static_blocking = true},  // DAS_steeringControl
     {0x2b9, 0, 8, .check_relay = true, .disable_static_blocking = true},  // DAS_control
     {0x27D, 0, 3, .check_relay = true, .disable_static_blocking = true},  // APS_eacMonitor
     {0x082, 0, 8, .check_relay = false, .disable_static_blocking = true}, // UI_tripPlanning (precondition)
     {0x3FD, 0, 8, .check_relay = false, .disable_static_blocking = true}, // UI_autopilotControl (FSD unlock)
-    {0x370, 0, 8, .check_relay = false, .disable_static_blocking = true}, // EPAS3S_sysStatus (nag killer)
+    {0x370, 2, 8, .check_relay = false, .disable_static_blocking = true}, // EPAS3S_sysStatus counter+1 echo
     {0x399, 0, 8, .check_relay = false, .disable_static_blocking = true}, // ISA speed chime suppress
     {0x3E9, 1, 8, .check_relay = false, .disable_static_blocking = true}, // DAS_bodyControls (validation only)
     {0x3C2, 1, 8, .check_relay = false, .disable_static_blocking = true}, // VCLEFT_switchStatus (validation only)
@@ -674,12 +829,15 @@ static safety_config tesla_init(uint16_t param) {
   };
 
   static const CanMsg TESLA_M3_Y_ARS408_TX_MSGS[] = {
+    {0x209, 0, 8, .check_relay = true, .disable_static_blocking = true},  // DAS_longControl bridge
+    {0x389, 0, 8, .check_relay = true, .disable_static_blocking = true},  // DAS_status2 custom ACC
+    {0x339, 1, 8, .check_relay = false, .disable_static_blocking = true}, // Service mode
     {0x488, 0, 4, .check_relay = true, .disable_static_blocking = true},
     {0x2b9, 0, 8, .check_relay = false},
     {0x27D, 0, 3, .check_relay = true, .disable_static_blocking = true},
     {0x082, 0, 8, .check_relay = false, .disable_static_blocking = true},
     {0x3FD, 0, 8, .check_relay = false, .disable_static_blocking = true},
-    {0x370, 0, 8, .check_relay = false, .disable_static_blocking = true},
+    {0x370, 2, 8, .check_relay = false, .disable_static_blocking = true}, // EPAS3S_sysStatus counter+1 echo
     {0x399, 0, 8, .check_relay = false, .disable_static_blocking = true},
     {0x3E9, 1, 8, .check_relay = false, .disable_static_blocking = true},
     {0x3C2, 1, 8, .check_relay = false, .disable_static_blocking = true},
@@ -689,12 +847,15 @@ static safety_config tesla_init(uint16_t param) {
   };
 
   static const CanMsg TESLA_M3_Y_LONG_ARS408_TX_MSGS[] = {
+    {0x209, 0, 8, .check_relay = true, .disable_static_blocking = true},  // DAS_longControl bridge
+    {0x389, 0, 8, .check_relay = true, .disable_static_blocking = true},  // DAS_status2 custom ACC
+    {0x339, 1, 8, .check_relay = false, .disable_static_blocking = true}, // Service mode
     {0x488, 0, 4, .check_relay = true, .disable_static_blocking = true},
     {0x2b9, 0, 8, .check_relay = true, .disable_static_blocking = true},
     {0x27D, 0, 3, .check_relay = true, .disable_static_blocking = true},
     {0x082, 0, 8, .check_relay = false, .disable_static_blocking = true},
     {0x3FD, 0, 8, .check_relay = false, .disable_static_blocking = true},
-    {0x370, 0, 8, .check_relay = false, .disable_static_blocking = true},
+    {0x370, 2, 8, .check_relay = false, .disable_static_blocking = true}, // EPAS3S_sysStatus counter+1 echo
     {0x399, 0, 8, .check_relay = false, .disable_static_blocking = true},
     {0x3E9, 1, 8, .check_relay = false, .disable_static_blocking = true},
     {0x3C2, 1, 8, .check_relay = false, .disable_static_blocking = true},
@@ -704,7 +865,9 @@ static safety_config tesla_init(uint16_t param) {
   };
 
   const uint16_t TESLA_FLAG_FSD_14 = 2;
+  const uint16_t TESLA_FLAG_FSD_LONG_CHILL = 4;
   tesla_fsd_14 = GET_FLAG(param, TESLA_FLAG_FSD_14);
+  tesla_fsd_long_chill = GET_FLAG(param, TESLA_FLAG_FSD_LONG_CHILL);
 
 #ifdef ALLOW_DEBUG
   const uint16_t TESLA_FLAG_LONGITUDINAL_CONTROL = 1;
@@ -713,6 +876,7 @@ static safety_config tesla_init(uint16_t param) {
 
   const uint16_t TESLA_PARAM_SP_VEHICLE_BUS = 1;
   const uint16_t TESLA_PARAM_SP_MADS_SCREEN_BUTTON_3_FINGER = 2;
+  const uint16_t TESLA_PARAM_SP_MADS_SCREEN_BUTTON_4_FINGER = 4;
   const uint16_t TESLA_PARAM_SP_MADS_SCREEN_BUTTON_5_FINGER = 8;
   const uint16_t TESLA_PARAM_SP_DYNAMIC_AUTO_STOCK = 16;
   const uint16_t TESLA_PARAM_SP_AP_HYBRID_HANDOFF = 64;
@@ -722,11 +886,14 @@ static safety_config tesla_init(uint16_t param) {
   const uint16_t TESLA_PARAM_SP_AUTO_SPEED_LIMIT = 1024;
   const uint16_t TESLA_PARAM_SP_ARS408_RADAR = 2048;
   const uint16_t TESLA_PARAM_SP_STOCK_AP = 32;  // 本地改动
+  const uint16_t TESLA_PARAM_SP_FSD_BRIDGE_LAT = 4096;
 
   tesla_has_vehicle_bus = GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_VEHICLE_BUS);
 
   if (GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_MADS_SCREEN_BUTTON_3_FINGER)) {
     tesla_mads_screen_button_fingers = 3U;
+  } else if (GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_MADS_SCREEN_BUTTON_4_FINGER)) {
+    tesla_mads_screen_button_fingers = 4U;
   } else if (GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_MADS_SCREEN_BUTTON_5_FINGER)) {
     tesla_mads_screen_button_fingers = 5U;
   } else {
@@ -735,6 +902,7 @@ static safety_config tesla_init(uint16_t param) {
 
   tesla_dynamic_auto_stock = GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_DYNAMIC_AUTO_STOCK);
   tesla_stock_ap = GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_STOCK_AP);  // 本地改动
+  tesla_fsd_bridge_lat = GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_FSD_BRIDGE_LAT);
   tesla_ap_hybrid_handoff = GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_AP_HYBRID_HANDOFF);
   tesla_ap_hybrid_lateral_handoff = GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_AP_HYBRID_LATERAL_HANDOFF);
   tesla_turn_signal_validation = GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_TURN_SIGNAL_VALIDATION);
@@ -753,6 +921,10 @@ static safety_config tesla_init(uint16_t param) {
   tesla_ambient_session_ts = 0U;
   tesla_ambient_session_count = 0U;
   tesla_stock_aeb = false;
+  tesla_long_control_stack = 0U;
+  tesla_nag_ap_state = 0xFFU;
+  tesla_nag_hands_on_require = 0xFFU;
+  tesla_custom_acc_speed = GET_FLAG(current_safety_param_sp, 8192);
   tesla_stock_steering_control = false;
   tesla_stock_steering_control_prev = false;
   tesla_stock_longitudinal_active = false;
@@ -822,9 +994,11 @@ static safety_config tesla_init(uint16_t param) {
 const safety_hooks tesla_hooks = {
   .init = tesla_init,
   .rx = tesla_rx_hook,
+    .rx_preprocess = tesla_nag_mask_hook,
   .rx_observer = tesla_ambient_rx_observer,
   .tx = tesla_tx_hook,
   .fwd = tesla_fwd_hook,
+  .inject = tesla_nag_inject_hook,
   .get_counter = tesla_get_counter,
   .get_checksum = tesla_get_checksum,
   .compute_checksum = tesla_compute_checksum,

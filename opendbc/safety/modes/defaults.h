@@ -11,9 +11,11 @@ void default_rx_hook(const CANPacket_t *msg) {
 
 // *** no output safety mode ***
 
-// Param 1 is a tightly-scoped offroad Tesla ambient-light test. It preserves
-// no-output forwarding behavior and permits only one fixed-red accessory frame.
+// Bit 0 is a tightly-scoped offroad Tesla ambient-light test.
+// Bit 1 is the one-shot VCSEC service-mode request on CAN2/Vcan.
+// Both preserve no-output forwarding behavior and permit only fixed TX frames.
 static bool nooutput_ambient_enabled = false;
+static bool nooutput_service_enabled = false;
 static bool nooutput_ambient_template_valid = false;
 static bool nooutput_ambient_tx_valid = false;
 static uint8_t nooutput_ambient_template[7] = {0U, 0U, 0U, 0U, 0U, 0U, 0U};
@@ -24,6 +26,10 @@ static uint8_t nooutput_ambient_session_count = 0U;
 
 static const CanMsg NOOUTPUT_AMBIENT_TX_MSGS[] = {
   {0x679, 1, 7, .check_relay = false, .disable_static_blocking = true},
+};
+
+static const CanMsg NOOUTPUT_SERVICE_TX_MSGS[] = {
+  {0x339, 1, 8, .check_relay = false, .disable_static_blocking = true},
 };
 
 static void nooutput_ambient_reset(void) {
@@ -39,10 +45,14 @@ static void nooutput_ambient_reset(void) {
 }
 
 static safety_config nooutput_init(uint16_t param) {
-  nooutput_ambient_enabled = param == 1U;
+  nooutput_ambient_enabled = (param & 1U) != 0U;
+  nooutput_service_enabled = (param & 2U) != 0U;
   nooutput_ambient_reset();
   safety_config ret = (safety_config){NULL, 0, NULL, 0, true}; // NOLINT(readability/braces)
-  if (nooutput_ambient_enabled) {
+  if (nooutput_service_enabled) {
+    ret.tx_msgs = NOOUTPUT_SERVICE_TX_MSGS;
+    ret.tx_msgs_len = sizeof(NOOUTPUT_SERVICE_TX_MSGS) / sizeof(NOOUTPUT_SERVICE_TX_MSGS[0]);
+  } else if (nooutput_ambient_enabled) {
     ret.tx_msgs = NOOUTPUT_AMBIENT_TX_MSGS;
     ret.tx_msgs_len = sizeof(NOOUTPUT_AMBIENT_TX_MSGS) / sizeof(NOOUTPUT_AMBIENT_TX_MSGS[0]);
   }
@@ -63,6 +73,15 @@ static void nooutput_rx_observer(const CANPacket_t *msg) {
 
 static bool nooutput_tx_hook(const CANPacket_t *msg) {
   bool tx = false;
+  if (nooutput_service_enabled && (msg->addr == 0x339U)) {
+    const uint8_t service_payload[8] = {0U, 0U, 0U, 0U, 0U, 0x80U, 0U, 0U};
+    tx = true;
+    for (uint8_t i = 0U; i < 8U; i++) {
+      if (msg->data[i] != service_payload[i]) {
+        tx = false;
+      }
+    }
+  }
   if (nooutput_ambient_enabled && (msg->addr == 0x679U)) {
     const uint32_t now = microsecond_timer_get();
     const bool fresh = nooutput_ambient_template_valid &&
