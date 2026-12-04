@@ -9,6 +9,11 @@ from opendbc.sunnypilot.car.tesla.carstate_ext import CarStateExt
 
 ButtonType = structs.CarState.ButtonEvent.Type
 STEERING_KNUCKLE_ARM_LENGTH_M = 0.11
+TESLA_AP_ACTIVE_STATES = frozenset((3, 4, 5, 6))
+TESLA_AP_EXIT_STATES = frozenset((8, 9))
+TESLA_AP_FAULT_STATES = frozenset((14, 15))
+TESLA_AP_IDLE_STATES = frozenset((0, 1, 2))
+STOCK_AP_LKAS_SETTLED_SAMPLES = 5
 
 
 class CarState(CarStateBase, CarStateExt):
@@ -20,21 +25,63 @@ class CarState(CarStateBase, CarStateExt):
 
     self.summon = False
     self.summon_prev = False
+    self.autopark = False
     self.cruise_override = False
     self.cruise_enabled_prev = False
 
     self.hands_on_level = 0
     self.prev_acc_state = 0
     self.das_control = None
+    self.das_long_control = None
+    self.das_steering_control = None
+    self.autopilot_state = 0
+
+    self._stock_ap_lkas_session = False
+    self._stock_ap_lkas_settled_samples = 0
+
+  def update_autopark_state(self, autopark_state: str, cruise_enabled: bool):
+    autopark_now = autopark_state in ("ACTIVE", "COMPLETE", "SELFPARK_STARTED")
+    if autopark_now and not self.summon_prev and not self.cruise_enabled_prev:
+      self.autopark = True
+    if not autopark_now:
+      self.autopark = False
+    # Keep the legacy attribute for the panda-side gate and older callers.
+    self.summon = self.autopark
+    self.summon_prev = autopark_now
+    self.cruise_enabled_prev = cruise_enabled
 
   def update_summon_state(self, summon_state: str, cruise_enabled: bool):
-    summon_now = summon_state in ("ACTIVE", "COMPLETE", "SELFPARK_STARTED")
-    if summon_now and not self.summon_prev and not self.cruise_enabled_prev:
-      self.summon = True
-    if not summon_now:
-      self.summon = False
-    self.summon_prev = summon_now
-    self.cruise_enabled_prev = cruise_enabled
+    self.update_autopark_state(summon_state, cruise_enabled)
+
+  def _update_stock_ap_lkas_session(self, autopilot_state: int, steering_control_type: int) -> bool:
+    # Tesla reports an active AP/FSD state while its own lateral control is
+    # commanding the rack. That is not an invalid LKAS setting in openpilot.
+    # Track one OEM AP session so the short abort tail is covered as well.
+    if autopilot_state in TESLA_AP_FAULT_STATES:
+      self._stock_ap_lkas_session = False
+      self._stock_ap_lkas_settled_samples = 0
+      return True
+
+    if autopilot_state in TESLA_AP_ACTIVE_STATES:
+      self._stock_ap_lkas_session = True
+      self._stock_ap_lkas_settled_samples = 0
+      return False
+
+    if self._stock_ap_lkas_session:
+      if autopilot_state in TESLA_AP_EXIT_STATES:
+        self._stock_ap_lkas_settled_samples = 0
+        return False
+
+      if autopilot_state in TESLA_AP_IDLE_STATES and steering_control_type == 0:
+        self._stock_ap_lkas_settled_samples += 1
+        if self._stock_ap_lkas_settled_samples >= STOCK_AP_LKAS_SETTLED_SAMPLES:
+          self._stock_ap_lkas_session = False
+          self._stock_ap_lkas_settled_samples = 0
+      else:
+        self._stock_ap_lkas_settled_samples = 0
+      return False
+
+    return autopilot_state not in TESLA_AP_IDLE_STATES
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp_party = can_parsers[Bus.party]
@@ -86,14 +133,13 @@ class CarState(CarStateBase, CarStateExt):
     cruise_state = self.can_define.dv["DI_state"]["DI_cruiseState"].get(int(cp_party.vl["DI_state"]["DI_cruiseState"]), None)
     speed_units = self.can_define.dv["DI_state"]["DI_speedUnits"].get(int(cp_party.vl["DI_state"]["DI_speedUnits"]), None)
 
-    # DI_autoparkState is used by Summon, not autopark (which uses DAS_autopilotState = ACTIVE_AUTOPARK)
-    summon_state = self.can_define.dv["DI_state"]["DI_autoparkState"].get(int(cp_party.vl["DI_state"]["DI_autoparkState"]), None)
+    autopark_state = self.can_define.dv["DI_state"]["DI_autoparkState"].get(int(cp_party.vl["DI_state"]["DI_autoparkState"]), None)
     cruise_enabled = cruise_state in ("ENABLED", "STANDSTILL", "OVERRIDE", "PRE_FAULT", "PRE_CANCEL")
     self.cruise_override = cruise_state in ("OVERRIDE")
-    self.update_summon_state(summon_state, cruise_enabled)
+    self.update_autopark_state(autopark_state, cruise_enabled)
 
     # Match panda safety cruise engaged logic
-    ret.cruiseState.enabled = cruise_enabled and not self.summon
+    ret.cruiseState.enabled = cruise_enabled and not self.autopark
     if speed_units == "KPH":
       ret.cruiseState.speedCluster = cp_party.vl["DI_state"]["DI_digitalSpeed"] * CV.KPH_TO_MS
     elif speed_units == "MPH":
@@ -138,16 +184,25 @@ class CarState(CarStateBase, CarStateExt):
 
     # LKAS
     ret.stockLkas = cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"] == 2  # LANE_KEEP_ASSIST
+    self.das_steering_control = copy.copy(cp_ap_party.vl["DAS_steeringControl"])
 
     # Stock Autosteer should be disengaged (includes FSD)
     # TODO: find for TESLA_MODEL_X and HW2.5 vehicles
     if not (self.CP.flags & TeslaFlags.MISSING_DAS_SETTINGS):
-      ret.invalidLkasSetting = cp_ap_party.vl["DAS_status"]["DAS_autopilotState"] not in (0, 1, 2) # DISABLED, UNAVAILABLE, AVAILABLE
+      autopilot_state = int(cp_ap_party.vl["DAS_status"]["DAS_autopilotState"])
+      self.autopilot_state = autopilot_state
+      steering_control_type = int(cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"])
+      ret.invalidLkasSetting = self._update_stock_ap_lkas_session(autopilot_state, steering_control_type)
+    else:
+      self._stock_ap_lkas_session = False
+      self._stock_ap_lkas_settled_samples = 0
 
     # Buttons # ToDo: add Gap adjust button
 
     # Messages needed by carcontroller
     self.das_control = copy.copy(cp_ap_party.vl["DAS_control"])
+    das_long_control = cp_ap_party.vl["DAS_longControl"]
+    self.das_long_control = copy.copy(das_long_control) if int(das_long_control["DAS_longControlStack"]) == 3 else None
 
     CarStateExt.update(self, ret, ret_sp, can_parsers)
 

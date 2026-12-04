@@ -1,3 +1,5 @@
+import math
+
 from opendbc.car import DT_CTRL
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.tesla.values import CANBUS, CarControllerParams, TeslaFlags
@@ -16,15 +18,18 @@ class TeslaCAN:
     self.packer = packer
     self.jerk = 0.0
 
-  def create_steering_control(self, angle, enabled):
+  def create_steering_control(self, angle, enabled, control_type=None, haptic_request=0):
     # On FSD 14+, ANGLE_CONTROL behavior changed to allow user winddown while actuating.
     # with openpilot, after overriding w/ ANGLE_CONTROL the wheel snaps back to the original angle abruptly
     # so we now use LANE_KEEP_ASSIST to match stock FSD.
     # see carstate.py for more details
+    # control_type is already in vehicle wire format when supplied by the stock
+    # AP/FSD bridge. Otherwise use openpilot's ANGLE_CONTROL equivalent.
+    steer_control_type = int(control_type) if enabled and control_type is not None else get_steer_ctrl_type(self.CP.flags, 1 if enabled else 0)
     values = {
       "DAS_steeringAngleRequest": -angle,
-      "DAS_steeringHapticRequest": 0,
-      "DAS_steeringControlType": get_steer_ctrl_type(self.CP.flags, 1 if enabled else 0),
+      "DAS_steeringHapticRequest": int(haptic_request),
+      "DAS_steeringControlType": steer_control_type,
     }
 
     return self.packer.make_can_msg("DAS_steeringControl", CANBUS.party, values)
@@ -46,6 +51,36 @@ class TeslaCAN:
       "DAS_controlCounter": counter,
     }
     return self.packer.make_can_msg("DAS_control", CANBUS.party, values)
+
+  def create_longitudinal_bridge(self, stock_control):
+    # Preserve Tesla's complete 0x2B9 profile, including the stock counter.
+    values = dict(stock_control)
+    values.pop("DAS_controlChecksum", None)
+    return self.packer.make_can_msg("DAS_control", CANBUS.party, values)
+
+  def create_longitudinal_209_bridge(self, stock_control, accel_max_limit=None, jerk_limits=None):
+    accel_fwd_t0 = float(stock_control["DAS_velocityProfile_accelFwd_t0"])
+    if accel_max_limit is not None:
+      accel_fwd_t0 = min(accel_fwd_t0, accel_max_limit)
+    accel_fwd_t0 = math.floor(((accel_fwd_t0 + 0.216) / 0.012) + 1e-9) * 0.012 - 0.216
+    jerk_t0t1 = float(stock_control["DAS_velocityProfile_jerkFwd_t0t1"])
+    jerk_t1t2 = float(stock_control["DAS_velocityProfile_jerkFwd_t1t2"])
+    if jerk_limits is not None:
+      jerk_min, jerk_max = jerk_limits
+      jerk_t0t1 = min(max(jerk_t0t1, jerk_min), jerk_max)
+      jerk_t1t2 = min(max(jerk_t1t2, jerk_min), jerk_max)
+    values = {
+      "DAS_longControlCounter": int(stock_control["DAS_longControlCounter"]),
+      "DAS_gearRequest": int(stock_control["DAS_gearRequest"]),
+      "DAS_velocityProfile_accelFwd_t0": accel_fwd_t0,
+      "DAS_velocityProfile_jerkFwd_t0t1": jerk_t0t1,
+      "DAS_velocityProfile_futureTargetSpeedFwd": float(stock_control["DAS_velocityProfile_futureTargetSpeedFwd"]),
+      "DAS_velocityProfile_jerkFwd_t1t2": jerk_t1t2,
+      "DAS_velocityProfile_maxAllowedTargetErrorReg": float(stock_control["DAS_velocityProfile_maxAllowedTargetErrorReg"]),
+      "DAS_velocityProfile_calcDelay": float(stock_control["DAS_velocityProfile_calcDelay"]),
+      "DAS_longControlStack": 3,
+    }
+    return self.packer.make_can_msg("DAS_longControl", CANBUS.party, values)
 
   def create_steering_allowed(self):
     values = {

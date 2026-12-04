@@ -272,14 +272,18 @@ class CoopSteeringCarController:
     apply_angle_lim = self.resume_rate_limiter.update(apply_angle, angle_rate_delta_lim)
     return apply_angle_lim
 
-  def update(self, apply_angle, lat_active, CP_SP: structs.CarParamsSP, CS: structs.CarState, VM: VehicleModel) -> CoopSteeringDataSP:
+  def update(self, apply_angle, lat_active, CP_SP: structs.CarParamsSP, CS: structs.CarState, VM: VehicleModel,
+             apply_limits: bool = True) -> CoopSteeringDataSP:
     angle_coop_enabled = CP_SP.flags & TeslaFlagsSP.COOP_STEERING.value
 
     # avoid sudden rotation on engagement
-    apply_angle = self.resume_steer_desired_rate_limit(lat_active, apply_angle, CS.out.steeringRateDeg)
+    if apply_limits:
+      apply_angle = self.resume_steer_desired_rate_limit(lat_active, apply_angle, CS.out.steeringRateDeg)
 
     if not lat_active or not angle_coop_enabled:
       self.reset_override_state(apply_angle)
+      if not apply_limits:
+        self.coop_apply_angle_sat_last = apply_angle
       return CoopSteeringDataSP(apply_angle, lat_active)
 
     # apply_angle = self.overriding_steer_desired_accel_limit(apply_angle, CS.out.vEgo, CS.out.steeringTorque)
@@ -295,10 +299,13 @@ class CoopSteeringCarController:
 
     apply_angle += self.angle_override
 
-    # final rate limit - matching panda safety
-    self.coop_apply_angle_sat_last = apply_steer_angle_limits_vm(apply_angle, self.coop_apply_angle_sat_last, CS.out.vEgoRaw,
-                                                    CS.out.steeringAngleDeg, lat_active, CoopSteeringCarControllerParams, VM)
-    sat_error = apply_angle - self.coop_apply_angle_sat_last
-    self.angle_override = self.unwind_on_saturation(self.angle_override, sat_error)
+    if apply_limits:
+      # final rate limit - matching panda safety
+      self.coop_apply_angle_sat_last = apply_steer_angle_limits_vm(apply_angle, self.coop_apply_angle_sat_last, CS.out.vEgoRaw,
+                                                      CS.out.steeringAngleDeg, lat_active, CoopSteeringCarControllerParams, VM)
+      sat_error = apply_angle - self.coop_apply_angle_sat_last
+      self.angle_override = self.unwind_on_saturation(self.angle_override, sat_error)
+    else:
+      self.coop_apply_angle_sat_last = apply_angle
 
     return CoopSteeringDataSP(self.coop_apply_angle_sat_last, lat_active)

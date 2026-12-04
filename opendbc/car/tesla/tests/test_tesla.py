@@ -1,14 +1,99 @@
 import re
 import unittest
+from unittest.mock import patch
 
-from opendbc.car import gen_empty_fingerprint
-from opendbc.car.structs import CarParams
+from opendbc.can import CANPacker
+from opendbc.car import Bus, gen_empty_fingerprint
+from opendbc.car.structs import CarParams, CarParamsSP
+from opendbc.car.tesla.carstate import CarState
 from opendbc.car.tesla.interface import CarInterface
 from opendbc.car.tesla.fingerprints import FW_VERSIONS
 from opendbc.car.tesla.radar_interface import RADAR_START_ADDR
-from opendbc.car.tesla.values import CAR
+from opendbc.car.tesla.values import CAR, CANBUS, DBC, TeslaFlags
+from opendbc.sunnypilot.car.tesla.carstate_ext import CarStateExt
 
 Ecu = CarParams.Ecu
+
+class TestTeslaCarState(unittest.TestCase):
+  @staticmethod
+  def _make_car_state(candidate, flags=0):
+    CP = CarParams(carFingerprint=candidate.value, flags=int(flags), steerRatio=12.0)
+    CP_SP = CarParamsSP()
+    cs = CarState(CP, CP_SP)
+    return cs, cs.get_can_parsers(CP, CP_SP)
+
+  @staticmethod
+  def _update(cs, parsers, candidate, autopilot_state, steering_control_type=1, autosteer_enabled=0):
+    parsers[Bus.ap_party].vl["DAS_settings"]
+    parsers[Bus.ap_party].vl["DAS_status"]
+    parsers[Bus.ap_party].vl["DAS_steeringControl"]
+    counter = getattr(cs, "_test_can_counter", 0)
+    cs._test_can_counter = (counter + 1) % 16
+    packer = CANPacker(DBC[candidate][Bus.party])
+    parsers[Bus.ap_party].update([(0, [
+      packer.make_can_msg("DAS_settings", CANBUS.autopilot_party, {"DAS_autosteerEnabled": autosteer_enabled}),
+      packer.make_can_msg("DAS_status", CANBUS.autopilot_party, {
+        "DAS_autopilotState": autopilot_state,
+        "DAS_autopilotHandsOnState": 2,
+        "DAS_statusCounter": counter,
+      }),
+      packer.make_can_msg("DAS_steeringControl", CANBUS.autopilot_party, {
+        "DAS_steeringControlType": steering_control_type,
+        "DAS_steeringControlCounter": counter,
+      }),
+    ])])
+
+    with patch.object(CarStateExt, "update", lambda *args: None):
+      ret, _ = cs.update(parsers)
+    return ret
+
+  def test_idle_state_with_autosteer_enabled_is_not_invalid(self):
+    for candidate in (CAR.TESLA_MODEL_3, CAR.TESLA_MODEL_Y):
+      for autopilot_state in (0, 1, 2):
+        with self.subTest(candidate=candidate, autopilot_state=autopilot_state):
+          cs, parsers = self._make_car_state(candidate)
+          ret = self._update(cs, parsers, candidate, autopilot_state, steering_control_type=0, autosteer_enabled=1)
+          self.assertFalse(ret.invalidLkasSetting)
+
+  def test_active_stock_ap_session_suppresses_invalid_lkas(self):
+    for candidate in (CAR.TESLA_MODEL_3, CAR.TESLA_MODEL_Y):
+      for autopilot_state in (3, 4, 5, 6):
+        with self.subTest(candidate=candidate, autopilot_state=autopilot_state):
+          cs, parsers = self._make_car_state(candidate)
+          ret = self._update(cs, parsers, candidate, autopilot_state)
+          self.assertFalse(ret.invalidLkasSetting)
+
+  def test_exit_state_without_observed_session_keeps_protection(self):
+    candidate = CAR.TESLA_MODEL_3
+    cs, parsers = self._make_car_state(candidate)
+    ret = self._update(cs, parsers, candidate, 8, steering_control_type=0)
+    self.assertTrue(ret.invalidLkasSetting)
+
+  def test_abort_tail_is_suppressed_until_oem_control_settles(self):
+    candidate = CAR.TESLA_MODEL_3
+    cs, parsers = self._make_car_state(candidate)
+    self.assertFalse(self._update(cs, parsers, candidate, 6).invalidLkasSetting)
+    self.assertFalse(self._update(cs, parsers, candidate, 8, steering_control_type=0).invalidLkasSetting)
+    self.assertFalse(self._update(cs, parsers, candidate, 9, steering_control_type=0).invalidLkasSetting)
+    for _ in range(5):
+      self.assertFalse(self._update(cs, parsers, candidate, 1, steering_control_type=0).invalidLkasSetting)
+    self.assertFalse(cs._stock_ap_lkas_session)
+    self.assertTrue(self._update(cs, parsers, candidate, 8, steering_control_type=0).invalidLkasSetting)
+
+  def test_stock_ap_fault_states_are_always_reported(self):
+    candidate = CAR.TESLA_MODEL_3
+    cs, parsers = self._make_car_state(candidate)
+    self.assertFalse(self._update(cs, parsers, candidate, 6).invalidLkasSetting)
+    self.assertTrue(self._update(cs, parsers, candidate, 14).invalidLkasSetting)
+    self.assertFalse(self._update(cs, parsers, candidate, 6).invalidLkasSetting)
+    self.assertTrue(self._update(cs, parsers, candidate, 15).invalidLkasSetting)
+
+  def test_missing_das_settings_skips_invalid_lkas_check(self):
+    candidate = CAR.TESLA_MODEL_3
+    cs, parsers = self._make_car_state(candidate, TeslaFlags.MISSING_DAS_SETTINGS)
+    ret = self._update(cs, parsers, candidate, 14, autosteer_enabled=1)
+    self.assertFalse(ret.invalidLkasSetting)
+
 
 # Fields prefixed unknown_* we observe structurally but don't know the meaning of.
 # Only `platform` has evidence-backed semantic meaning (matches car_model in FW_VERSIONS).

@@ -3,6 +3,7 @@
 #include "opendbc/safety/declarations.h"
 
 #define TESLA_COMMON_RX_CHECKS \
+  {.msg = {{0x209, 2, 8, 25U, .max_counter = 7U, .ignore_quality_flag = true}, { 0 }, { 0 }}},    /* DAS_longControl */                              \
   {.msg = {{0x2b9, 2, 8, 25U, .max_counter = 7U, .ignore_quality_flag = true}, { 0 }, { 0 }}},    /* DAS_control */                                  \
   {.msg = {{0x488, 2, 4, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},   /* DAS_steeringControl */                          \
   {.msg = {{0x257, 0, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},   /* DI_speed (speed in kph, gas pressed) */         \
@@ -20,6 +21,24 @@
 static bool tesla_longitudinal = false;
 static bool tesla_fsd_14 = false;
 static bool tesla_stock_aeb = false;
+static uint8_t tesla_long_control_stack = 0U;
+
+// Runtime flags use the Tesla feature flag control channel (0xF4).
+static bool tesla_fsd_alpha_long = false;
+static bool tesla_fsd_bridge_lat = false;
+static bool tesla_fsd_bridge_long = false;
+
+void tesla_set_alpha_long_enabled(bool enabled) {
+  tesla_fsd_alpha_long = enabled;
+}
+
+void tesla_set_fsd_bridge_lat(bool enabled) {
+  tesla_fsd_bridge_lat = enabled;
+}
+
+void tesla_set_fsd_long_chill(bool enabled) {
+  tesla_fsd_bridge_long = enabled;
+}
 
 // Only rising edges while controls are not allowed are considered for these systems:
 
@@ -44,7 +63,9 @@ uint8_t tesla_mads_screen_button_fingers = 0U;
 
 static uint8_t tesla_get_counter(const CANPacket_t *msg) {
   uint8_t cnt = 0;
-  if (msg->addr == 0x2b9U) {
+  if (msg->addr == 0x209U) {
+    cnt = msg->data[1] & 0x07U;
+  } else if (msg->addr == 0x2b9U) {
     // Signal: DAS_controlCounter
     cnt = msg->data[6] >> 5;
   }
@@ -68,7 +89,9 @@ static uint8_t tesla_get_counter(const CANPacket_t *msg) {
 
 static int _tesla_get_checksum_byte(const int addr) {
   int checksum_byte = -1;
-  if ((addr == 0x370) || (addr == 0x2b9) || (addr == 0x155)) {
+  if (addr == 0x209) {
+    checksum_byte = 0;
+  } else if ((addr == 0x370) || (addr == 0x2b9) || (addr == 0x155)) {
     // Signal: EPAS3S_sysStatusChecksum, DAS_controlChecksum, ESP_wheelRotationChecksum
     checksum_byte = 7;
   }
@@ -174,6 +197,10 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
     speed_mismatch_check(esp_speed);
   }
 
+  if (msg_matches(msg, 0x209U, 2U)) {
+    tesla_long_control_stack = msg->data[7] >> 5;
+  }
+
   // Brake pressed
   if (msg_matches(msg, 0x145U, 0U)) {
     brake_pressed = ((msg->data[3] >> 5) & 0x03U) == 2U;
@@ -236,149 +263,174 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
 
 static bool tesla_tx_hook(const CANPacket_t *msg) {
   const AngleSteeringLimits TESLA_STEERING_LIMITS = {
-    .max_angle = 3600,  // 360 deg, EPAS faults above this
+    .max_angle = 3600,
     .angle_deg_to_can = 10,
     .frequency = 50U,
   };
 
-  // NOTE: based off TESLA_MODEL_Y to match openpilot
+  // Based on TESLA_MODEL_Y to match openpilot.
   const AngleSteeringParams TESLA_STEERING_PARAMS = {
-    .slip_factor = -0.000580374383851451,  // calc_slip_factor(VM)
+    .slip_factor = -0.000580374383851451,
     .steer_ratio = 12.,
     .wheelbase = 2.89,
   };
 
-  const LongitudinalLimits TESLA_LONG_LIMITS = {
+  // Bridge Long forwards a full stock profile, so keep a wider envelope than Alpha Long.
+  const LongitudinalLimits TESLA_FSD_LONG_LIMITS = {
+    .max_accel = 450,       // 3 m/s^2
+    .min_accel = 250,       // -5 m/s^2
+    .inactive_accel = 375,  // 0 m/s^2
+  };
+
+  const LongitudinalLimits TESLA_ALPHA_LONG_LIMITS = {
     .max_accel = 425,       // 2 m/s^2
     .min_accel = 288,       // -3.48 m/s^2
-    .inactive_accel = 375,  // 0. m/s^2
+    .inactive_accel = 375,  // 0 m/s^2
   };
 
   bool tx = true;
   bool violation = false;
 
-  // Don't send any messages when Autopark is active
   if (tesla_summon) {
     violation = true;
   }
 
-  // Steering control: (0.1 * val) - 1638.35 in deg.
   if (msg->addr == 0x488U) {
-    // We use 1/10 deg as a unit here
     int raw_angle_can = ((msg->data[0] & 0x7FU) << 8) | msg->data[1];
     int desired_angle = raw_angle_can - 16384;
     int steer_control_type = msg->data[2] >> 5;
     const int angle_ctrl_type = tesla_get_steer_ctrl_type(1);
-    bool steer_control_enabled = steer_control_type == angle_ctrl_type;  // ANGLE_CONTROL
+    const int lkas_ctrl_type = tesla_get_steer_ctrl_type(2);
+    bool steer_control_enabled = (steer_control_type == angle_ctrl_type) ||
+                                  (steer_control_type == lkas_ctrl_type);
 
-    if (steer_angle_cmd_checks_vm(desired_angle, steer_control_enabled, TESLA_STEERING_LIMITS, TESLA_STEERING_PARAMS)) {
+    // A Tesla lateral bridge reproduces the stock steering controller, so the
+    // openpilot vehicle-model limiter must not rate-limit that command again.
+    if (!tesla_fsd_bridge_lat &&
+        steer_angle_cmd_checks_vm(desired_angle, steer_control_enabled, TESLA_STEERING_LIMITS, TESLA_STEERING_PARAMS)) {
       violation = true;
     }
 
-    bool valid_steer_control_type = (steer_control_type == 0) ||  // NONE
-                                    (steer_control_type == angle_ctrl_type);    // ANGLE_CONTROL
+    bool valid_steer_control_type = (steer_control_type == 0) ||
+                                    (steer_control_type == angle_ctrl_type);
+    if (tesla_fsd_bridge_lat) {
+      valid_steer_control_type = valid_steer_control_type || (steer_control_type == lkas_ctrl_type);
+    }
     if (!valid_steer_control_type) {
       violation = true;
     }
 
-    if (tesla_stock_steering_control) {
-      // Don't allow any steering commands when stock LKAS is active
+    if (tesla_stock_steering_control && !tesla_fsd_bridge_lat) {
       violation = true;
     }
   }
 
-  // DAS_control: longitudinal control message
   if (msg->addr == 0x2b9U) {
-    // No AEB events may be sent by openpilot
-    int aeb_event = msg->data[2] & 0x03U;
-    if (aeb_event != 0) {
+    const bool bridge_stock_long = tesla_fsd_bridge_long && !tesla_fsd_alpha_long;
+    if (!(tesla_fsd_alpha_long || (bridge_stock_long && controls_allowed))) {
       violation = true;
     }
 
-    // Don't send long/cancel messages when the stock AEB system is active
+    if ((msg->data[2] & 0x03U) != 0U) {  // openpilot must never request AEB
+      violation = true;
+    }
     if (tesla_stock_aeb) {
       violation = true;
     }
 
     int raw_accel_max = ((msg->data[6] & 0x1FU) << 4) | (msg->data[5] >> 4);
     int raw_accel_min = ((msg->data[5] & 0x0FU) << 5) | (msg->data[4] >> 3);
-    int acc_state = msg->data[1] >> 4;
+    const LongitudinalLimits active_long_limits = tesla_fsd_alpha_long ? TESLA_ALPHA_LONG_LIMITS : TESLA_FSD_LONG_LIMITS;
+    if ((raw_accel_max < active_long_limits.inactive_accel) &&
+        (raw_accel_min < active_long_limits.inactive_accel)) {
+      violation = true;
+    }
+    violation |= longitudinal_accel_checks(raw_accel_max, active_long_limits);
+    violation |= longitudinal_accel_checks(raw_accel_min, active_long_limits);
+  }
 
-    if (tesla_longitudinal) {
-      // Prevent both acceleration from being negative, as this could cause the car to reverse after coming to standstill
-      if ((raw_accel_max < TESLA_LONG_LIMITS.inactive_accel) && (raw_accel_min < TESLA_LONG_LIMITS.inactive_accel)) {
-        violation = true;
-      }
+  if (msg->addr == 0x209U) {
+    const bool bridge_stock_long = tesla_fsd_bridge_long && !tesla_fsd_alpha_long;
+    if (!(bridge_stock_long && controls_allowed)) {
+      violation = true;
+    }
 
-      // Don't allow any acceleration limits above the safety limits
-      violation |= longitudinal_accel_checks(raw_accel_max, TESLA_LONG_LIMITS);
-      violation |= longitudinal_accel_checks(raw_accel_min, TESLA_LONG_LIMITS);
-    } else {
-      // Can only send cancel longitudinal messages when not controlling longitudinal
-      if (acc_state != 13) {  // ACC_CANCEL_GENERIC_SILENT
-        violation = true;
-      }
+    uint8_t checksum = (uint8_t)((msg->addr & 0xFFU) + ((msg->addr >> 8) & 0xFFU));
+    for (int i = 1; i < 8; i++) {
+      checksum += msg->data[i];
+    }
+    if (((msg->data[7] >> 5) != 3U) || (msg->data[0] != checksum) || tesla_stock_aeb) {
+      violation = true;
+    }
+  }
 
-      // No actuation is allowed when not controlling longitudinal
-      if ((raw_accel_max != TESLA_LONG_LIMITS.inactive_accel) || (raw_accel_min != TESLA_LONG_LIMITS.inactive_accel)) {
-        violation = true;
+  // Service Mode is a fixed VCSEC request on CAN2/Vcan. Do not expose a
+  // general-purpose transmitter on this diagnostic address.
+  if (msg->addr == 0x339U) {
+    bool valid_service_mode_payload = (msg->data[5] == 0x80U);
+    for (int i = 0; i < 8; i++) {
+      if ((i != 5) && (msg->data[i] != 0U)) {
+        valid_service_mode_payload = false;
       }
+    }
+    if (!valid_service_mode_payload) {
+      violation = true;
     }
   }
 
   if (violation) {
     tx = false;
   }
-
   return tx;
 }
 
 static bool tesla_fwd_hook(int bus_num, int addr) {
   bool block_msg = false;
+  if (bus_num == 2 && !tesla_summon) {
+    if (addr == 0x27d) {  // APS_eacMonitor
+      block_msg = true;
+    }
 
-  if (bus_num == 2) {
-    if (!tesla_summon) {
-      // APS_eacMonitor
-      if (addr == 0x27d) {
-        block_msg = true;
-      }
+    // openpilot/CarController is the sole lateral sender. In bridge mode it
+    // reproduces the stock request instead of letting both controllers reach EPS.
+    if (addr == 0x488) {
+      block_msg = true;
+    }
 
-      // DAS_steeringControl
-      if ((addr == 0x488) && !tesla_stock_steering_control) {
-        block_msg = true;
-      }
-
-      // DAS_control
-      if (tesla_longitudinal && (addr == 0x2b9) && !tesla_stock_aeb) {
-        block_msg = true;
-      }
+    const bool bridge_stock_long = tesla_fsd_bridge_long && !tesla_fsd_alpha_long;
+    if ((addr == 0x2b9) && !tesla_stock_aeb) {
+      block_msg = tesla_fsd_alpha_long || (bridge_stock_long && controls_allowed);
+    }
+    if ((addr == 0x209) && (tesla_long_control_stack == 3U) && !tesla_stock_aeb) {
+      block_msg = bridge_stock_long && controls_allowed;
     }
   }
-
   return block_msg;
 }
 
 static safety_config tesla_init(uint16_t param) {
   static const CanMsg TESLA_M3_Y_TX_MSGS[] = {
-    {0x488, 0, 4, .check_relay = true, .disable_static_blocking = true},   // DAS_steeringControl
-    {0x2b9, 0, 8, .check_relay = false},                                   // DAS_control (for cancel)
-    {0x27D, 0, 3, .check_relay = true, .disable_static_blocking = true},   // APS_eacMonitor
-  };
-
-  static const CanMsg TESLA_M3_Y_LONG_TX_MSGS[] = {
     {0x488, 0, 4, .check_relay = true, .disable_static_blocking = true},  // DAS_steeringControl
     {0x2b9, 0, 8, .check_relay = true, .disable_static_blocking = true},  // DAS_control
+    {0x209, 0, 8, .check_relay = true, .disable_static_blocking = true},  // DAS_longControl stack 3
     {0x27D, 0, 3, .check_relay = true, .disable_static_blocking = true},  // APS_eacMonitor
+    {0x339, 1, 8, .check_relay = false},                                 // VCSEC_serviceDiagnosticRequest
   };
 
   const uint16_t TESLA_FLAG_FSD_14 = 2;
   tesla_fsd_14 = GET_FLAG(param, TESLA_FLAG_FSD_14);
 
-  SAFETY_UNUSED(param);
-#ifdef ALLOW_DEBUG
   const uint16_t TESLA_FLAG_LONGITUDINAL_CONTROL = 1;
   tesla_longitudinal = GET_FLAG(param, TESLA_FLAG_LONGITUDINAL_CONTROL);
-#endif
+  tesla_fsd_alpha_long = tesla_longitudinal;
+
+  const uint16_t TESLA_FLAG_FSD_LONG_CHILL = 4;
+  tesla_fsd_bridge_long = GET_FLAG(param, TESLA_FLAG_FSD_LONG_CHILL);
+
+  // Runtime feature flags are applied by pandad after safety init. Start them
+  // off so safety reinit and test instances never inherit stale bridge state.
+  tesla_fsd_bridge_lat = false;
+  tesla_fsd_bridge_long = false;
 
   const uint16_t TESLA_PARAM_SP_VEHICLE_BUS = 1;
   const uint16_t TESLA_PARAM_SP_MADS_SCREEN_BUTTON_3_FINGER = 2;
@@ -400,6 +452,7 @@ static safety_config tesla_init(uint16_t param) {
   tesla_stock_aeb = false;
   tesla_stock_steering_control = false;
   tesla_stock_steering_control_prev = false;
+  tesla_long_control_stack = 0U;
   // we need to assume Autopark/Summon on startup since DI_state is a low freq msg.
   // this is so that we don't fault if starting while these systems are active
   tesla_summon = true;
@@ -415,11 +468,9 @@ static safety_config tesla_init(uint16_t param) {
   };
 
   safety_config ret;
-  if (tesla_longitudinal) {
-    SET_TX_MSGS(TESLA_M3_Y_LONG_TX_MSGS, ret);
-  } else {
-    SET_TX_MSGS(TESLA_M3_Y_TX_MSGS, ret);
-  }
+  // Long mode is switchable at runtime. The TX hook still enforces that
+  // only the active replacement source may send these guarded messages.
+  SET_TX_MSGS(TESLA_M3_Y_TX_MSGS, ret);
 
   if (tesla_has_vehicle_bus) {
     SET_RX_CHECKS(tesla_model3_y_vehicle_bus_rx_checks, ret);

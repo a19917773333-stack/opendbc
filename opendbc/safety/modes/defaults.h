@@ -10,16 +10,37 @@ void default_rx_hook(const CANPacket_t *msg) {
 // GCOV_EXCL_STOP
 
 // *** no output safety mode ***
+// Bit 1 permits the fixed one-shot Tesla VCSEC service-mode request on CAN2/Vcan.
+static bool nooutput_service_enabled = false;
+
+static const CanMsg NOOUTPUT_SERVICE_TX_MSGS[] = {
+  {0x339, 1, 8, .check_relay = false, .disable_static_blocking = true},
+};
+
 static safety_config nooutput_init(uint16_t param) {
-  SAFETY_UNUSED(param);
-  return (safety_config){NULL, 0, NULL, 0, true};  // NOLINT(readability/braces)
+  nooutput_service_enabled = (param & 2U) != 0U;
+  safety_config ret = (safety_config){NULL, 0, NULL, 0, true};  // NOLINT(readability/braces)
+  if (nooutput_service_enabled) {
+    ret.tx_msgs = NOOUTPUT_SERVICE_TX_MSGS;
+    ret.tx_msgs_len = sizeof(NOOUTPUT_SERVICE_TX_MSGS) / sizeof(NOOUTPUT_SERVICE_TX_MSGS[0]);
+  }
+  return ret;
 }
 
 // GCOV_EXCL_START
 // Unreachable by design (doesn't define any tx msgs)
 static bool nooutput_tx_hook(const CANPacket_t *msg) {
-  SAFETY_UNUSED(msg);
-  return false;
+  bool tx = false;
+  if (nooutput_service_enabled && (msg->addr == 0x339U)) {
+    const uint8_t service_payload[8] = {0U, 0U, 0U, 0U, 0U, 0x80U, 0U, 0U};
+    tx = true;
+    for (uint8_t i = 0U; i < 8U; i++) {
+      if (msg->data[i] != service_payload[i]) {
+        tx = false;
+      }
+    }
+  }
+  return tx;
 }
 // GCOV_EXCL_STOP
 

@@ -63,6 +63,9 @@ class CANPacket:
 
 # Functions not captured by cdef_from_file (macros, non-standard formatting, or generated)
 ffi.cdef("""
+void tesla_set_alpha_long_enabled(bool enabled);
+void tesla_set_fsd_bridge_lat(bool enabled);
+void tesla_set_fsd_long_chill(bool enabled);
 int get_alternative_experience(void);
 int get_desired_angle_last(void);
 void set_honda_bosch_long(bool c);

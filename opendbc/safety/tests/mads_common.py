@@ -362,10 +362,13 @@ class MadsSafetyTestBase(unittest.TestCase):
       self.assertTrue(self.safety.get_controls_allowed_lateral())
 
       self._rx(self._user_brake_msg(True))
-      self.assertTrue(self.safety.get_controls_allowed_lateral())
+      self.assertEqual(not disengage_on_brake, self.safety.get_controls_allowed_lateral())
 
       self._rx(self._user_brake_msg(False))
-      self.assertEqual(not disengage_on_brake, self.safety.get_controls_allowed_lateral())
+      if disengage_on_brake:
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+      else:
+        self.assertTrue(self.safety.get_controls_allowed_lateral())
 
   def test_heartbeat_engaged_mads_exact_threshold(self):
     """Test that exactly 3 heartbeat mismatches triggers disengage (not 2 or 4)"""

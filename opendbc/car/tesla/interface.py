@@ -37,8 +37,10 @@ class CarInterface(CarInterfaceBase):
     ret.radarUnavailable = RADAR_START_ADDR not in fingerprint[1] or Bus.radar not in DBC[candidate]
 
     ret.alphaLongitudinalAvailable = True
+    # Keep the Tesla CAN bridge prepared at runtime. Alpha Long, Bridge Long,
+    # and stock longitudinal are selected after the interface starts.
+    ret.openpilotLongitudinalControl = True
     if alpha_long:
-      ret.openpilotLongitudinalControl = True
       ret.safetyConfigs[0].safetyParam |= TeslaSafetyFlags.LONG_CONTROL.value
 
     # Tesla expanded DAS_steeringControl->DAS_steeringControlType to 3 bits: first in the FSD 14 builds for HW4 around 10-26-2025,

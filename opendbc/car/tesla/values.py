@@ -132,6 +132,7 @@ class CarControllerParams:
 class TeslaSafetyFlags(IntFlag):
   LONG_CONTROL = 1
   FSD_14 = 2
+  FSD_LONG_CHILL = 4
 
   # deprecated flags
   DAS_STEERING_3_BIT_DEPRECATED = 2

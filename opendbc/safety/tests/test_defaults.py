@@ -15,6 +15,17 @@ class TestNoOutput(TestDefaultRxHookBase):
   SAFETY_MODEL = CarParams.SafetyModel.noOutput
 
   TX_MSGS = []
+class TestNoOutputService(TestNoOutput):
+  SAFETY_PARAM = 2
+
+  TX_MSGS = [[0x339, 1]]
+
+  def test_service_mode_payload(self):
+    service_payload = bytes([0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00])
+    self.assertTrue(self._tx(common.make_msg(1, 0x339, 8, service_payload)))
+    self.assertFalse(self._tx(common.make_msg(0, 0x339, 8, service_payload)))
+    self.assertFalse(self._tx(common.make_msg(2, 0x339, 8, service_payload)))
+    self.assertFalse(self._tx(common.make_msg(1, 0x339, 8, bytes(8))))
 class TestSilent(TestNoOutput):
   """SILENT uses same hooks as NOOUTPUT"""
   SAFETY_MODEL = CarParams.SafetyModel.silent
