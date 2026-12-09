@@ -35,7 +35,8 @@ class FakeParams:
 def make_cs(v_ego=20.0, cruise_enabled=True, stock_aeb=False,
             stock_counter=3, long_counter=2, autopark=False,
             steer_angle=10.0, control_type=2, haptic=1,
-            jerk_t0t1=-1.0, jerk_t1t2=1.0):
+            jerk_t0t1=-1.0, jerk_t1t2=1.0, v_cruise=100.0,
+            stock_accel=1.2, left_blinker=False, right_blinker=False):
   out = structs.CarState()
   out.vEgo = v_ego
   out.vEgoRaw = v_ego
@@ -44,9 +45,13 @@ def make_cs(v_ego=20.0, cruise_enabled=True, stock_aeb=False,
   out.steeringTorque = 0.0
   out.cruiseState.enabled = cruise_enabled
   out.stockAeb = stock_aeb
+  out.leftBlinker = left_blinker
+  out.rightBlinker = right_blinker
+  out.vCruise = v_cruise
 
   return SimpleNamespace(
     out=out,
+    vCruise=v_cruise,
     cruise_override=False,
     hands_on_level=0,
     autopark=autopark,
@@ -64,7 +69,7 @@ def make_cs(v_ego=20.0, cruise_enabled=True, stock_aeb=False,
     das_long_control={
       "DAS_longControlCounter": long_counter,
       "DAS_gearRequest": 0,
-      "DAS_velocityProfile_accelFwd_t0": 1.2,
+      "DAS_velocityProfile_accelFwd_t0": stock_accel,
       "DAS_velocityProfile_jerkFwd_t0t1": jerk_t0t1,
       "DAS_velocityProfile_futureTargetSpeedFwd": 80.0,
       "DAS_velocityProfile_jerkFwd_t1t2": jerk_t1t2,
@@ -90,6 +95,11 @@ def make_cc(steer_angle=0.0, accel=0.0, lat_active=False, long_active=False):
   )
 
 
+def make_cc_sp(has_lead=False, d_rel=20.0):
+  lead = SimpleNamespace(status=has_lead, dRel=d_rel)
+  return SimpleNamespace(leadOne=lead)
+
+
 class TestTeslaFsdBridge(unittest.TestCase):
   def setUp(self):
     self.CP = CarInterface.get_non_essential_params("TESLA_MODEL_Y")
@@ -103,6 +113,8 @@ class TestTeslaFsdBridge(unittest.TestCase):
       "TeslaFsdBridgeLat": False,
       "TeslaFsdLongChill": False,
       "AlphaLongitudinalEnabled": False,
+      "TeslaKickAss": False,
+      "TeslaCatchUp": False,
       "TeslaFsdJerkLimit": False,
       "TeslaFsdJerkMin": "-3.0",
       "TeslaFsdJerkMax": "3.0",
@@ -118,6 +130,12 @@ class TestTeslaFsdBridge(unittest.TestCase):
   @staticmethod
   def long_addresses(sends):
     return [send[0] for send in sends if send[0] in (0x209, 0x2B9)]
+
+  def accel_209(self, sends):
+    addr, dat, bus = self.send_for(sends, 0x209)
+    parser = CANParser(self.dbc_names[Bus.party], [("DAS_longControl", 0)], CANBUS.party)
+    parser.update((1, [(addr, dat, bus)]))
+    return parser.vl["DAS_longControl"]["DAS_velocityProfile_accelFwd_t0"]
 
   def test_bridge_lat_negates_and_clamps_stock_angle(self):
     self.configure(TeslaFsdBridgeLat=True)
@@ -201,6 +219,55 @@ class TestTeslaFsdBridge(unittest.TestCase):
     parser.update((1, [(addr, dat, bus)]))
     self.assertAlmostEqual(parser.vl["DAS_longControl"]["DAS_velocityProfile_jerkFwd_t0t1"], -3.0)
     self.assertAlmostEqual(parser.vl["DAS_longControl"]["DAS_velocityProfile_jerkFwd_t1t2"], 3.0)
+
+  def test_catch_up_off_preserves_existing_209_bridge(self):
+    self.configure(TeslaFsdLongChill=True)
+    stock = make_cs(v_ego=5.0 / 3.6, stock_accel=1.8)
+    _, sends = self.cc.update(make_cc(long_active=True), make_cc_sp(True, 10.0), stock, 0)
+
+    expected = self.cc.tesla_can.create_longitudinal_209_bridge(stock.das_long_control)
+    self.assertEqual(self.send_for(sends, 0x209), expected)
+    self.assertFalse(self.cc._follow_unlimit_active)
+
+  def test_catch_up_releases_and_smoothly_restores_accel_cap(self):
+    self.configure(TeslaFsdLongChill=True, TeslaCatchUp=True)
+    stock = make_cs(v_ego=40.0 / 3.6, stock_accel=1.5)
+    _, sends = self.cc.update(make_cc(long_active=True), make_cc_sp(True, 20.0), stock, 0)
+
+    expected = self.cc.tesla_can.create_longitudinal_209_bridge(stock.das_long_control)
+    self.assertEqual(self.send_for(sends, 0x209), expected)
+    self.assertTrue(self.cc._follow_unlimit_active)
+
+    stock.das_long_control["DAS_longControlCounter"] += 1
+    _, sends = self.cc.update(make_cc(long_active=True), make_cc_sp(False), stock, 0)
+    self.assertFalse(self.cc._follow_unlimit_active)
+    self.assertLess(self.cc._accel_max_slew, CarControllerParams.ACCEL_MAX)
+    self.assertLessEqual(self.accel_209(sends), CarControllerParams.ACCEL_MAX)
+
+  def test_kick_ass_adds_012_without_exceeding_planned_accel(self):
+    self.configure(TeslaFsdLongChill=True, TeslaKickAss=True)
+    stock = make_cs(v_ego=80.0 / 3.6, v_cruise=100.0, stock_accel=0.0)
+    _, sends = self.cc.update(make_cc(accel=1.0, long_active=True), make_cc_sp(False), stock, 0)
+
+    self.assertAlmostEqual(self.accel_209(sends), 0.12, delta=0.02)
+
+    with patch("opendbc.car.tesla.carcontroller.Params", None):
+      self.cc = CarController(self.dbc_names, self.CP, self.CP_SP)
+    self.configure(TeslaFsdLongChill=True, TeslaKickAss=True)
+    stock = make_cs(v_ego=80.0 / 3.6, v_cruise=100.0, stock_accel=0.0)
+    _, sends = self.cc.update(make_cc(accel=0.08, long_active=True), make_cc_sp(False), stock, 0)
+    self.assertLessEqual(self.accel_209(sends), 0.08)
+
+  def test_kick_ass_blocks_with_lead_or_turn_signal(self):
+    self.configure(TeslaFsdLongChill=True, TeslaKickAss=True)
+    stock = make_cs(v_ego=80.0 / 3.6, v_cruise=100.0, stock_accel=0.0)
+    _, sends = self.cc.update(make_cc(accel=1.0, long_active=True), make_cc_sp(True), stock, 0)
+    self.assertAlmostEqual(self.accel_209(sends), 0.0, delta=0.02)
+
+    stock.das_long_control["DAS_longControlCounter"] += 1
+    stock.out.leftBlinker = True
+    _, sends = self.cc.update(make_cc(accel=1.0, long_active=True), make_cc_sp(False), stock, 0)
+    self.assertAlmostEqual(self.accel_209(sends), 0.0, delta=0.02)
 
   def test_alpha_dynamic_curve_caps_low_speed_acceleration(self):
     self.configure(AlphaLongitudinalEnabled=True)
