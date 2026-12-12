@@ -60,6 +60,7 @@ class CarController(CarControllerBase):
     self.tesla_can = TeslaCAN(CP, self.packer)
     self._params = Params() if Params is not None else None
     self._service_mode_frames_remaining = 0
+    self._service_mode_status_until_ns = 0
     self._follow_unlimit_active = False
     self._accel_max_slew = None
 
@@ -190,6 +191,7 @@ class CarController(CarControllerBase):
     if not autopark_active and self._service_mode_frames_remaining > 0:
       can_sends.append((0x339, bytes.fromhex("0000000000800000"), CANBUS.vehicle))
       self._service_mode_frames_remaining -= 1
+      self._service_mode_status_until_ns = now_nanos + 3_000_000_000
 
     # Wait until a driver override clears before steering.
     lat_active = CC.latActive and not CS.out.steeringDisengage
@@ -256,9 +258,11 @@ class CarController(CarControllerBase):
     planned_accel = (float(np.clip(actuators.accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
                      if CC.longActive else 0.0)
     kick_ass_active = False
+    fsd_bridge_long_active = False
 
     if bridge_stock_long and CS.out.cruiseState.enabled and not block_long_replacement and das_long is not None:
       if int(das_long["DAS_longControlStack"]) == 3:
+        fsd_bridge_long_active = True
         long_counter = int(das_long["DAS_longControlCounter"])
         if long_counter != self.das_long_control_counter_last:
           stock_accel = float(das_long["DAS_velocityProfile_accelFwd_t0"])
@@ -295,6 +299,12 @@ class CarController(CarControllerBase):
         self.das_long_control_counter_last = None
     else:
       self.das_long_control_counter_last = None
+
+    CS.kickAssActive = kick_ass_active
+    CS.catchUpActive = self.settings.catch_up and catch_up_accel_max_limit is None
+    CS.fsdBridgeLatActive = self.fsd_bridge_active
+    CS.fsdBridgeLongActive = fsd_bridge_long_active
+    CS.serviceModeActive = now_nanos < self._service_mode_status_until_ns
 
     if self.settings.alpha_long:
       self.das_control_counter_last = None

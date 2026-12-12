@@ -166,3 +166,8 @@ class CarControlSP:
 @auto_dataclass
 class CarStateSP:
   speedLimit: float = auto_field()
+  kickAssActive: bool = auto_field()
+  catchUpActive: bool = auto_field()
+  fsdBridgeLatActive: bool = auto_field()
+  fsdBridgeLongActive: bool = auto_field()
+  serviceModeActive: bool = auto_field()
